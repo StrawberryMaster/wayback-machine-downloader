@@ -1,18 +1,27 @@
+# encoding: UTF-8
+
 require 'json'
 require 'uri'
 require 'time'
 require 'thread'
+require 'zlib'
+require 'stringio'
 
 module ArchiveAPI
   DEFAULT_RATE_LIMIT_COOLDOWN = 30.0
-  DEFAULT_CDX_INTERVAL = 2.5 # 1 request every 2.5 seconds
+  DEFAULT_CDX_INTERVAL = 2.5 # 24 req/min
+  MAX_RETRY_DELAY = 120.0    # cap exponential backoff so large --retry values don't hang forever
+  MAX_RETRY_AFTER = 300.0    # cap server-supplied Retry-After against bogus/extreme values
+  MAX_EXPONENT = 10          # to prevent overflow
+  MAX_BODY_SNIPPET = 160
 
   class RateLimitError < StandardError
-    attr_reader :retry_after
+    attr_reader :retry_after, :status_code
 
-    def initialize(message, retry_after = nil)
+    def initialize(message, retry_after = nil, status_code: 429)
       super(message)
       @retry_after = retry_after
+      @status_code = status_code
     end
   end
 
@@ -24,7 +33,7 @@ module ArchiveAPI
   class << self
     attr_accessor :cdx_interval
 
-    # pace CDX requests to avoid exceeding the rate limit
+    # pace CDX requests across threads to avoid exceeding the shared rate limit
     def pace_cdx_request
       @cdx_mutex.synchronize do
         loop do
@@ -41,7 +50,7 @@ module ArchiveAPI
       end
     end
 
-    # extend the cooldown period for CDX requests, e.g., after receiving a 429 response
+    # extend the global cooldown period for CDX requests (e.g., after 429 or 503)
     def extend_cdx_cooldown(seconds)
       seconds = seconds.to_f
       return if seconds <= 0
@@ -62,18 +71,17 @@ module ArchiveAPI
     end
   end
 
-  def get_raw_list_from_api(url, page_index, http)
-    # Automatically append /* for host-only URLs
-    # This is a workaround for an issue with the API and *some* domains.
-    # See https://github.com/StrawberryMaster/wayback-machine-downloader/issues/6
-    # But don't do this when exact_url flag is set, and never append twice
+  def get_raw_list_from_api(url, page_index, http, exact: false)
+    # Automatically append /* or set matchType=prefix for non-exact queries
+    # This is a workaround. See: https://github.com/StrawberryMaster/wayback-machine-downloader/issues/6
     normalized_url = url.to_s.strip
     
     # strip protocol for CDX query
     clean_url = normalized_url.sub(%r{\Ahttps?://}i, '')
     # ensure wildcard/matchType for domain-wide crawling
     match_type = nil
-    unless @exact_url || clean_url.include?('*')
+
+    unless @exact_url || exact || clean_url.include?('*')
       if clean_url.end_with?('/')
         clean_url = "#{clean_url}*"
       elsif !clean_url.include?('/')
@@ -96,20 +104,23 @@ module ArchiveAPI
       # acquire slot from the process-wide proactive pacer before sending request
       ArchiveAPI.pace_cdx_request
 
-      if HTTPX_AVAILABLE && http.is_a?(HTTPX::Session)
+      if defined?(HTTPX_AVAILABLE) && HTTPX_AVAILABLE && http.is_a?(HTTPX::Session)
         response = http.get(request_url)
         raise response.error if response.is_a?(HTTPX::ErrorResponse)
 
         code = response.status
         body = response.body.to_s.strip
+        reason = ''
       else
+        version = defined?(WaybackMachineDownloader::VERSION) ? WaybackMachineDownloader::VERSION : '2.5.2'
         request = Net::HTTP::Get.new(request_url)
-        request["User-Agent"] = "wmd-straw/#{WaybackMachineDownloader::VERSION rescue '2.5.2'}"
+        request["User-Agent"] = "WaybackMachineDownloader/#{version}"
         request["Connection"] = "keep-alive"
         request["Accept-Encoding"] = "gzip, deflate"
         response = http.request(request)
         code = response.code.to_i
         body = decompress_body(response)
+        reason = response.respond_to?(:message) ? response.message.to_s : ''
       end
 
       case code
@@ -117,7 +128,7 @@ module ArchiveAPI
         return [] if body.empty?
         begin
           json = JSON.parse(body)
-          # check if the response contains the header ["timestamp", "original"]
+          # strip header row if present
           json.shift if json.first == ["timestamp", "original"]
           json
         rescue JSON::ParserError => e
@@ -128,31 +139,49 @@ module ArchiveAPI
         return []
       when 429
         retry_after = retry_after_seconds(response)
-        raise RateLimitError.new(
-          "Server error 429: #{response.respond_to?(:message) ? response.message : 'Too Many Requests'}",
-          retry_after
-        )
-      when 500, 502, 503, 504
-        raise "Server error #{code}: #{response.respond_to?(:message) ? response.message : ''}"
+        snippet = body_snippet(body)
+        msg = "Server error 429: #{reason.empty? ? 'Too Many Requests' : reason}"
+        msg += " (#{snippet})" unless snippet.empty?
+        raise RateLimitError.new(msg, retry_after, status_code: 429)
+      when 503
+        retry_after = retry_after_seconds(response)
+        snippet = body_snippet(body)
+        msg = "Server error 503: #{reason.empty? ? 'Service Unavailable' : reason}"
+        msg += " (#{snippet})" unless snippet.empty?
+        raise RateLimitError.new(msg, retry_after, status_code: 503)
+      when 500, 502, 504
+        snippet = body_snippet(body)
+        msg = "Server error #{code}: #{reason}"
+        msg += " (#{snippet})" unless snippet.empty?
+        raise msg
       else
-        raise "Unexpected API response #{code} for #{url}"
+        snippet = body_snippet(body)
+        msg = "Unexpected API response #{code} for #{url}"
+        msg += " (#{snippet})" unless snippet.empty?
+        raise msg
       end
     rescue Net::ReadTimeout, Net::OpenTimeout, StandardError => e
       if retries < max_retries
         retries += 1
         jitter = rand(0.0..1.0)
+        exp = [retries - 1, MAX_EXPONENT].min
+        backoff = [base_delay * (2 ** exp), MAX_RETRY_DELAY].min
 
         if e.is_a?(RateLimitError)
-          # if the server provided a Retry-After header, use that; otherwise, use an exponential backoff with a minimum cooldown
-          fallback = [DEFAULT_RATE_LIMIT_COOLDOWN, base_delay * (2 ** (retries - 1))].max
-          cooldown = (e.retry_after || fallback) + (e.retry_after ? 0 : jitter)
-          ArchiveAPI.extend_cdx_cooldown(cooldown)
+          fallback = e.status_code == 429 ? [DEFAULT_RATE_LIMIT_COOLDOWN, backoff].max : backoff
+          cooldown = if e.retry_after && e.retry_after > 0
+                       [e.retry_after, MAX_RETRY_AFTER].min
+                     else
+                       [fallback, MAX_RETRY_DELAY].min + jitter
+                     end
 
-          warn "Wayback CDX API rate limited (429) for #{url}. " \
+          ArchiveAPI.extend_cdx_cooldown(cooldown)
+          label = e.status_code == 429 ? "rate limited (429)" : "unavailable (503)"
+          warn "Wayback CDX API #{label} for #{url}: #{e.message}. " \
                "Pausing CDX requests for #{cooldown.round(2)}s " \
                "(attempt #{retries}/#{max_retries})..."
         else
-          sleep_time = (base_delay * (2 ** (retries - 1))) + jitter
+          sleep_time = backoff + jitter
           warn "Error talking to Wayback CDX API (#{e.class}: #{e.message}) for #{url}. " \
                "Retrying in #{sleep_time.round(2)}s (attempt #{retries}/#{max_retries})..."
           sleep(sleep_time)
@@ -167,7 +196,7 @@ module ArchiveAPI
   end
 
   def parameters_for_api(page_index)
-    parameters = [["fl", "timestamp,original"], ["gzip", "true"]]
+    parameters = [["fl", "timestamp,original"]]
     parameters.push(["collapse", "digest"]) unless @keep_duplicates || @all_timestamps
     parameters.push(["filter", "statuscode:2..|30[12378]"]) unless @all
     parameters.push(["from", @from_timestamp.to_s]) if @from_timestamp && @from_timestamp != 0
@@ -179,7 +208,7 @@ module ArchiveAPI
   private
 
   def retry_after_seconds(response)
-    raw = if HTTPX_AVAILABLE && defined?(HTTPX::Response) && response.is_a?(HTTPX::Response)
+    raw = if defined?(HTTPX_AVAILABLE) && HTTPX_AVAILABLE && defined?(HTTPX::Response) && response.is_a?(HTTPX::Response)
             response.headers['retry-after']
           elsif response.respond_to?(:[])
             response['Retry-After'] || response['retry-after']
@@ -199,13 +228,23 @@ module ArchiveAPI
     body = response.body.to_s
     return body if body.empty?
 
-    case response['content-encoding']
-    when 'gzip'
-      Zlib::GzipReader.new(StringIO.new(body)).read rescue body
-    when 'deflate'
-      Zlib::Inflate.inflate(body) rescue body
-    else
-      body.strip
-    end
+    encoding = response['content-encoding'].to_s.downcase.strip
+    decoded = case encoding
+              when 'gzip'
+                Zlib::GzipReader.new(StringIO.new(body)).read rescue body
+              when 'deflate'
+                Zlib::Inflate.inflate(body) rescue body
+              else
+                body
+              end
+
+    decoded.strip
+  end
+
+  def body_snippet(body, max_len: MAX_BODY_SNIPPET)
+    return "" if body.nil? || body.empty?
+    cleaned = body.to_s.dup.force_encoding(Encoding::UTF_8).scrub
+    cleaned = cleaned.gsub(/<[^>]+>/, ' ').gsub(/\s+/, ' ').strip
+    cleaned.length > max_len ? "#{cleaned[0, max_len]}..." : cleaned
   end
 end

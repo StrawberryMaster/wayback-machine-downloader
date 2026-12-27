@@ -29,9 +29,12 @@ class ConnectionPool
   MAX_AGE = 300
   CLEANUP_INTERVAL = 60
   DEFAULT_TIMEOUT = 30
+  DEFAULT_READ_TIMEOUT = 120
   MAX_RETRIES = 3
 
-  def initialize(size)
+  def initialize(size, timeout: DEFAULT_TIMEOUT, read_timeout: DEFAULT_READ_TIMEOUT)
+    @timeout = timeout
+    @read_timeout = read_timeout
     @pool = SizedQueue.new(size)
     size.times { @pool << nil }
     @cleanup_thread = schedule_cleanup
@@ -135,16 +138,16 @@ class ConnectionPool
     if HTTPX_AVAILABLE
       HTTPX.with(
         timeout: {
-          connect_timeout: DEFAULT_TIMEOUT,
-          read_timeout: DEFAULT_TIMEOUT,
-          write_timeout: DEFAULT_TIMEOUT
+          connect_timeout: @timeout,
+          read_timeout: @read_timeout,
+          write_timeout: @timeout
         }
       )
     else
       http = Net::HTTP.new("web.archive.org", 443)
       http.use_ssl = true
-      http.read_timeout = DEFAULT_TIMEOUT
-      http.open_timeout = DEFAULT_TIMEOUT
+      http.read_timeout = @read_timeout
+      http.open_timeout = @timeout
       http.keep_alive_timeout = 30
       http.max_retries = MAX_RETRIES
 
@@ -217,10 +220,13 @@ class WaybackMachineDownloader
     @rewritten = params[:rewritten]
     @reset = params[:reset]
     @keep = params[:keep]
-    @timeout = params[:timeout] || DEFAULT_TIMEOUT
+    explicit_timeout = params[:timeout]&.to_i
+    explicit_timeout = nil if explicit_timeout && explicit_timeout <= 0
+    @timeout = explicit_timeout || DEFAULT_TIMEOUT
+    read_timeout = explicit_timeout || ConnectionPool::DEFAULT_READ_TIMEOUT
     @logger = setup_logger
     @failed_downloads = Concurrent::Array.new
-    @connection_pool = ConnectionPool.new(CONNECTION_POOL_SIZE)
+    @connection_pool = ConnectionPool.new(CONNECTION_POOL_SIZE, timeout: @timeout, read_timeout: read_timeout)
     @db_mutex = Mutex.new
     @rewrite = params[:rewrite] || false
     @delay = params[:delay] ? params[:delay].to_f : 0.0
@@ -846,7 +852,7 @@ class WaybackMachineDownloader
         # attempt to find the best snapshot timestamp for this asset to increase hit rate
         begin
           @connection_pool.with_connection do |connection|
-            snapshots = get_raw_list_from_api(asset_wbm_url, 0, connection)
+            snapshots = get_raw_list_from_api(asset_wbm_url, 0, connection, exact: true)
             if snapshots && snapshots.any?
               # choose the most recent snapshot at or before the
               # parent page timestamp, else the latest available
