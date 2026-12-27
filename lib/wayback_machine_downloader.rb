@@ -185,6 +185,35 @@ class WaybackMachineDownloader
   STATE_CDX_FILENAME = ".cdx.json"
   STATE_DB_FILENAME = ".downloaded.txt"
 
+  REQUISITE_CONTENT_TYPE_EXTS = {
+    'image/jpeg' => '.jpg',
+    'image/jpg' => '.jpg',
+    'image/png' => '.png',
+    'image/gif' => '.gif',
+    'image/webp' => '.webp',
+    'image/svg+xml' => '.svg',
+    'image/x-icon' => '.ico',
+    'image/vnd.microsoft.icon' => '.ico',
+    'image/bmp' => '.bmp',
+    'image/avif' => '.avif',
+    'text/css' => '.css',
+    'text/javascript' => '.js',
+    'application/javascript' => '.js',
+    'application/x-javascript' => '.js',
+    'application/json' => '.json',
+    'font/woff' => '.woff',
+    'font/woff2' => '.woff2',
+    'font/ttf' => '.ttf',
+    'font/otf' => '.otf',
+    'application/font-woff' => '.woff',
+    'application/font-woff2' => '.woff2',
+    'application/pdf' => '.pdf',
+    'video/mp4' => '.mp4',
+    'video/webm' => '.webm',
+    'audio/mpeg' => '.mp3',
+    'audio/ogg' => '.ogg'
+  }.freeze
+
 
   attr_accessor :base_url, :exact_url, :directory, :all_timestamps,
     :from_timestamp, :to_timestamp, :only_filter, :exclude_filter,
@@ -621,7 +650,7 @@ class WaybackMachineDownloader
               puts progress_message if progress_message
             end
           end
-          # sppend to DB only after successful download outside the connection block
+          # append to DB only after successful download outside the connection block
           if download_success
             append_to_db(file_remote_info[:file_id])
           end
@@ -762,7 +791,7 @@ class WaybackMachineDownloader
 
       append_to_db(file_remote_info[:file_id])
 
-      if @page_requisites && File.extname(existing_path) =~ /\.(html?|shtml|php|asp|aspx|ashx|jsp|do|action|cgi|pl|cfm)$/i
+      if @page_requisites && !file_remote_info[:is_requisite] && File.extname(existing_path) =~ /\.(html?|shtml|php|asp|aspx|ashx|jsp|do|action|cgi|pl|cfm)$/i
         process_page_requisites(existing_path, file_remote_info)
       end
       return
@@ -785,7 +814,7 @@ class WaybackMachineDownloader
     if download_success
       append_to_db(file_remote_info[:file_id])
 
-      if @page_requisites && downloaded_path && File.extname(downloaded_path) =~ /\.(html?|php|asp|aspx|jsp)$/i
+      if @page_requisites && !file_remote_info[:is_requisite] && downloaded_path && File.extname(downloaded_path) =~ /\.(html?|php|asp|aspx|jsp)$/i
         process_page_requisites(downloaded_path, file_remote_info)
       end
     end
@@ -803,12 +832,12 @@ class WaybackMachineDownloader
 
     # prepare base URI for resolving relative paths
     parent_raw = parent_remote_info[:file_url]
-    parent_raw = "http://#{parent_raw}" unless parent_raw.match?(/^https?:\/\//)
+    parent_raw = "http://#{parent_raw}" unless parent_raw.match?(%r{\Ahttps?://}i)
 
     begin
       base_uri = URI(parent_raw)
       # calculate the "root" host of the site we are downloading to compare later
-      current_project_host = URI("http://" + @base_url.gsub(%r{^https?://}, '')).host
+      current_project_host = URI("http://" + @base_url.gsub(%r{\Ahttps?://}i, '')).host
     rescue URI::InvalidURIError
       return
     end
@@ -833,63 +862,56 @@ class WaybackMachineDownloader
           end
         end
 
-        # filter out navigation links (pages) vs assets
-        # skip if extension is empty or looks like an HTML page
-        path = resolved_uri.path
-        ext = File.extname(path).downcase
-        if ext.empty? || ['.html', '.htm', '.php', '.asp', '.aspx'].include?(ext)
-           next
-        end
+        next unless resolved_uri.host && %w[http https].include?(resolved_uri.scheme&.downcase)
 
         # construct the original URL to query the Wayback API
-        asset_wbm_url = if resolved_uri.scheme
-                          "#{resolved_uri.scheme}://#{resolved_uri.host}#{resolved_uri.path}"
-                        else
-                          "#{resolved_uri.host}#{resolved_uri.path}"
-                        end
-        asset_wbm_url += "?#{resolved_uri.query}" if resolved_uri.query
+        asset_wbm_url = "#{resolved_uri.scheme}://#{resolved_uri.host}#{resolved_uri.path}"
+        asset_wbm_url += "?#{resolved_uri.query}" if resolved_uri.query && !resolved_uri.query.empty?
 
-        # attempt to find the best snapshot timestamp for this asset to increase hit rate
-        begin
-          @connection_pool.with_connection do |connection|
-            snapshots = get_raw_list_from_api(asset_wbm_url, 0, connection, exact: true)
-            if snapshots && snapshots.any?
-              # choose the most recent snapshot at or before the
-              # parent page timestamp, else the latest available
-              chosen = snapshots.select { |ts, _| ts.to_i <= parent_timestamp.to_i }.max_by { |s| s[0].to_i } || snapshots.max_by { |s| s[0].to_i }
-              asset_timestamp = chosen[0].to_i if chosen
-            end
-          end
-        rescue => e
-          @logger.warn("Failed to query CDX for #{asset_wbm_url}: #{e.message}") if @logger
-        end
-
-        # construct the local file ID
-        #  if the asset is on the SAME domain, strip the domain from the folder path
-        #  if it's on a DIFFERENT domain (e.g. cdn.jquery.com), keep the domain folder
-        if resolved_uri.host == current_project_host
-           # e.g. /static/css/style.css
-           asset_file_id = resolved_uri.path
-           asset_file_id = asset_file_id[1..-1] if asset_file_id.start_with?('/')
+        # construct the local file ID before hitting CDX
+        # so we skip already-queued assets fast
+        if resolved_uri.host.downcase == current_project_host&.downcase
+          asset_path = resolved_uri.path.to_s
+          asset_path = asset_path[1..-1] if asset_path.start_with?('/')
+          asset_file_id = asset_path
+          asset_file_id += "?#{resolved_uri.query}" if resolved_uri.query && !resolved_uri.query.empty?
         else
-           # e.g. cdn.google.com/jquery.js
-           asset_file_id = asset_wbm_url
+          # keep domain folder for cross-host assets (e.g. cdn.google.com/jquery.js)
+          asset_file_id = asset_wbm_url
         end
 
+        next if asset_file_id.empty?
       rescue URI::InvalidURIError, StandardError
         next
       end
 
-      # sanitize and queue
       asset_id = sanitize_and_prepare_id(asset_file_id, asset_wbm_url)
+      next if @session_downloaded_ids.include?(asset_id)
 
+      # attempt to find the best snapshot timestamp for this asset to increase hit rate
+      begin
+        @connection_pool.with_connection do |connection|
+          snapshots = get_raw_list_from_api(asset_wbm_url, 0, connection, exact: true)
+          if snapshots && snapshots.any?
+            # choose the most recent snapshot at or before the
+            # parent page timestamp, else use the latest available
+            chosen = snapshots.select { |ts, _| ts.to_i <= parent_timestamp.to_i }.max_by { |s| s[0].to_i } || snapshots.max_by { |s| s[0].to_i }
+            asset_timestamp = chosen[0].to_i if chosen
+          end
+        end
+      rescue => e
+        @logger.warn("Failed to query CDX for #{asset_wbm_url}: #{e.message}") if @logger
+      end
+
+      # re-check after CDX lookup in case another thread queued the same asset concurrently
       unless @session_downloaded_ids.include?(asset_id)
         @session_downloaded_ids.add(asset_id)
 
         new_file_info = {
           file_url: asset_wbm_url,
           timestamp: asset_timestamp,
-          file_id: asset_id
+          file_id: asset_id,
+          is_requisite: true
         }
 
         @download_mutex.synchronize do
@@ -902,7 +924,7 @@ class WaybackMachineDownloader
     end
   end
 
-    def structure_dir_path dir_path
+  def structure_dir_path dir_path
     begin
       # check if it's already a directory; if not, try to create it
       FileUtils::mkdir_p dir_path unless File.directory? dir_path
@@ -1073,37 +1095,71 @@ class WaybackMachineDownloader
       return ["#{color("[SKIPPED]", :yellow)} #{file_url} (unsafe path)", nil]
     end
 
+    is_requisite = !!file_remote_info[:is_requisite]
+    allow_ext_from_content_type = is_requisite &&
+                                  file_id != "" &&
+                                  file_url[-1] != '/' &&
+                                  sanitized_path_elements.last &&
+                                  !sanitized_path_elements.last.include?('.')
+
     # check existence *before* download attempt
     # this handles cases where a file was created manually or by a previous partial run without a .db entry
-    if File.exist? file_path
-       return ["#{color("[EXISTS]", :cyan)} #{file_url} (#{@processed_file_count + 1}/#{@total_to_download})", file_path]
+    if File.exist?(file_path)
+      return ["#{color("[EXISTS]", :cyan)} #{file_url} (#{@processed_file_count + 1}/#{@total_to_download})", file_path]
+    end
+
+    if allow_ext_from_content_type && (existing_asset = find_extensionless_asset_on_disk(dir_path))
+      return ["#{color("[EXISTS]", :cyan)} #{file_url} (#{@processed_file_count + 1}/#{@total_to_download})", existing_asset]
     end
 
     begin
-      structure_dir_path dir_path
-      status = download_with_retry(file_path, file_url, file_timestamp, http)
+      status, saved_path = download_with_retry(
+        file_path,
+        file_url,
+        file_timestamp,
+        http,
+        0,
+        allow_ext_from_content_type: allow_ext_from_content_type
+      )
+      saved_path ||= file_path
 
       case status
       when :saved
-        if @rewrite && File.extname(file_path) =~ /\.(html?|shtml|css|js|php|asp|aspx|jsp|cgi|pl)$/i
-          rewrite_urls_to_relative(file_path)
+        if @rewrite && File.extname(saved_path) =~ /\.(html?|shtml|css|js|php|asp|aspx|jsp|cgi|pl)$/i
+          rewrite_urls_to_relative(saved_path)
         end
-        return ["#{color("[SAVED]", :green)}  #{file_url} (#{@processed_file_count + 1}/#{@total_to_download})", file_path]
+        return ["#{color("[SAVED]", :green)}  #{file_url} (#{@processed_file_count + 1}/#{@total_to_download})", saved_path]
       when :skipped_not_found
         return ["#{color("[NOT FOUND]", :yellow)} #{file_url} (#{@processed_file_count + 1}/#{@total_to_download})", nil]
       else
-        # ideally, this case should not be reached if download_with_retry behaves as expected.
-        # ideally, this case should not be reached if download_with_retry behaves as expected.
+        # ideally, this case should not be reached if download_with_retry behaves as expected
         return ["#{color("[UNKNOWN]", :magenta)} #{file_url} (#{@processed_file_count + 1}/#{@total_to_download})", nil]
       end
     rescue StandardError => e
       msg = "#{color("[FAILED]", :red)}  #{file_url} # #{e} (#{@processed_file_count + 1}/#{@total_to_download})"
-      if File.exist?(file_path) and File.size(file_path) == 0
+      if File.exist?(file_path) && File.size(file_path) == 0
         File.delete(file_path)
         msg += "\n#{file_path} was empty and was removed."
       end
       return [msg, nil]
     end
+  end
+
+  def find_extensionless_asset_on_disk(base_path)
+    REQUISITE_CONTENT_TYPE_EXTS.values.uniq.each do |ext|
+      candidate = "#{base_path}#{ext}"
+      return candidate if File.file?(candidate) && path_inside_backup?(candidate)
+    end
+    nil
+  end
+
+  def extract_content_type(response, connection)
+    raw = if defined?(HTTPX_AVAILABLE) && HTTPX_AVAILABLE && connection.is_a?(HTTPX::Session)
+            response.headers['content-type']
+          else
+            response['content-type']
+          end
+    Array(raw).first.to_s.split(';', 2).first.to_s.strip.downcase
   end
 
   # derive the local filesystem path for a sanitized `file_id` stored in the DB
@@ -1119,7 +1175,15 @@ class WaybackMachineDownloader
       return File.join(dir_path, 'index.html')
     elsif file_id[-1] == '/' || (raw_path_elements.last && !raw_path_elements.last.include?('.'))
       dir_path = File.join(current_backup_path, *raw_path_elements)
-      return File.join(dir_path, 'index.html')
+      default_path = File.join(dir_path, 'index.html')
+      return default_path if File.exist?(default_path)
+
+      if file_id[-1] != '/' && path_inside_backup?(dir_path)
+        existing_asset = find_extensionless_asset_on_disk(dir_path)
+        return existing_asset if existing_asset
+      end
+
+      return default_path
     else
       filename = raw_path_elements.pop
       dir_path = File.join(current_backup_path, *raw_path_elements)
@@ -1302,7 +1366,7 @@ class WaybackMachineDownloader
     "(#{url})"
   end
 
-  def download_with_retry(file_path, file_url, file_timestamp, connection, redirect_count = 0)
+  def download_with_retry(file_path, file_url, file_timestamp, connection, redirect_count = 0, allow_ext_from_content_type: false)
     retries = 0
     begin
       wayback_url = build_wayback_url(file_url, file_timestamp)
@@ -1314,13 +1378,27 @@ class WaybackMachineDownloader
       if Gem.win_platform? && file_path.length > 255
         @logger.warn("Skipped #{file_url}: Path too long for Windows (#{file_path.length} chars)")
         @failed_downloads << {url: file_url, error: "Path too long for Windows"}
-        return :skipped_not_found
+        return [:skipped_not_found, nil]
       end
 
       # reject invalid/unencoded wayback_url, behaving as if the resource weren't found
       if not @url_regexp.match?(wayback_url)
-          @logger.warn("Skipped #{file_url}: invalid URL")
-          return :skipped_not_found
+        @logger.warn("Skipped #{file_url}: invalid URL")
+        return [:skipped_not_found, nil]
+      end
+
+      resolve_target_path = lambda do |response|
+        target = file_path
+        if allow_ext_from_content_type
+          mime = extract_content_type(response, connection)
+          ext = REQUISITE_CONTENT_TYPE_EXTS[mime]
+          if ext
+            candidate = "#{File.dirname(file_path)}#{ext}"
+            target = candidate if path_inside_backup?(candidate)
+          end
+        end
+        structure_dir_path(File.dirname(target))
+        target
       end
 
       if HTTPX_AVAILABLE && connection.is_a?(HTTPX::Session)
@@ -1331,11 +1409,13 @@ class WaybackMachineDownloader
         code = response.status
 
         save_response_body = lambda do
+          target_path = resolve_target_path.call(response)
           if response.respond_to?(:copy_to)
-            response.copy_to(file_path)
+            response.copy_to(target_path)
           else
-            response.body.copy_to(file_path)
+            response.body.copy_to(target_path)
           end
+          target_path
         end
       else
         request = Net::HTTP::Get.new(URI(wayback_url))
@@ -1347,7 +1427,8 @@ class WaybackMachineDownloader
         code = response.code.to_i
 
         save_response_body = lambda do
-          File.open(file_path, "wb") do |file|
+          target_path = resolve_target_path.call(response)
+          File.open(target_path, "wb") do |file|
             body = response.body
             if response['content-encoding'] == 'gzip' && body && !body.empty?
               begin
@@ -1363,27 +1444,28 @@ class WaybackMachineDownloader
               file.write(body) if body
             end
           end
+          target_path
         end
       end
 
       if @all
         case code
         when 200..599
-          save_response_body.call
+          saved_path = save_response_body.call
           if (300..399).cover?(code)
             @logger.info("Saved redirect page for #{file_url} (status #{code}).")
           elsif (400..599).cover?(code)
             @logger.info("Saved error page for #{file_url} (status #{code}).")
           end
-          return :saved
+          return [:saved, saved_path]
         else
           # for any other response type when --all is true, treat as an error to be retried or failed
           raise "Unhandled HTTP response: #{code}"
         end
       else # not @all (our default behavior)
         if (200..299).cover?(code)
-          save_response_body.call
-          return :saved
+          saved_path = save_response_body.call
+          return [:saved, saved_path]
         elsif (300..399).cover?(code)
           raise "Too many redirects for #{file_url}" if redirect_count >= 5
           location = if HTTPX_AVAILABLE && connection.is_a?(HTTPX::Session)
@@ -1393,13 +1475,23 @@ class WaybackMachineDownloader
                      end
           @logger.warn("Redirect found for #{file_url} -> #{location}")
           redirected_source = resolve_redirect_source(file_url, location)
-          return download_with_retry(file_path, redirected_source, file_timestamp, connection, redirect_count + 1)
+          return download_with_retry(
+            file_path,
+            redirected_source,
+            file_timestamp,
+            connection,
+            redirect_count + 1,
+            allow_ext_from_content_type: allow_ext_from_content_type
+          )
         elsif code == 429
           sleep(RATE_LIMIT * 2)
           raise "Rate limited, retrying..."
         elsif code == 404
           @logger.warn("File not found, skipping: #{file_url}")
-          return :skipped_not_found
+          return [:skipped_not_found, nil]
+        elsif [401, 403, 410].include?(code)
+          @logger.warn("Access denied/gone (#{code}), skipping: #{file_url}")
+          return [:skipped_not_found, nil]
         else
           raise "HTTP Error: #{code}"
         end

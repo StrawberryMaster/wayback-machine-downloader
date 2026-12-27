@@ -81,7 +81,7 @@ module ArchiveAPI
     # ensure wildcard/matchType for domain-wide crawling
     match_type = nil
 
-    unless @exact_url || exact || clean_url.include?('*')
+    unless @exact_url || exact || clean_url.include?('*') || clean_url.include?('?')
       if clean_url.end_with?('/')
         clean_url = "#{clean_url}*"
       elsif !clean_url.include?('/')
@@ -136,6 +136,12 @@ module ArchiveAPI
         end
       when 400
         # CDX API occasionally returns 400 when page index exceeds total available pages (that is, end of pagination)
+        return []
+      when 401, 403, 404
+        snippet = body_snippet(body)
+        msg = "CDX access denied/not found (#{code}) for #{url}"
+        msg += " (#{snippet})" unless snippet.empty?
+        warn msg
         return []
       when 429
         retry_after = retry_after_seconds(response)

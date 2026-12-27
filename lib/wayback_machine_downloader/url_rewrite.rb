@@ -1,11 +1,15 @@
 # frozen_string_literal: true
 
+require 'cgi'
+require 'digest'
+require 'uri'
+
 module URLRewrite
   # server-side extensions that should work locally
   SERVER_SIDE_EXTS = %w[
-    .php .php3 .phtml 
-    .asp .aspx .ashx .asmx .asa 
-    .jsp .jspx .do .action 
+    .php .php3 .phtml
+    .asp .aspx .ashx .asmx .asa
+    .jsp .jspx .do .action
     .cgi .pl .py .cfm .shtml
   ].freeze
 
@@ -57,7 +61,7 @@ module URLRewrite
       end
     end
 
-    # rewrite root-relative in CSS
+    # rewrite root-relative URLs in CSS
     content = content.gsub(/url\(\s*["']?\/([^"'\)\/][^"'\)]*?)["']?\s*\)/i) do
       path = $1
       local = normalize_path_for_local("/#{path}", root_prefix)
@@ -77,10 +81,13 @@ module URLRewrite
   end
 
   def normalize_path_for_local(path, root_prefix = './')
-    path = path.to_s.strip
+    path = CGI.unescapeHTML(path.to_s).strip
     return "#{root_prefix}index.html" if path.empty? || path == "/"
 
-    path_part, query_part = path.split('?', 2)
+    path_and_query, fragment = path.split('#', 2)
+    fragment_suffix = fragment ? "##{fragment}" : ''
+
+    path_part, query_part = path_and_query.to_s.split('?', 2)
     path_part = "/index.html" if path_part.nil? || path_part.empty? || path_part == "/"
 
     # hash query parameters to match sanitize_and_prepare_id
@@ -98,12 +105,22 @@ module URLRewrite
     ext = File.extname(path_part).downcase
     unless SERVER_SIDE_EXTS.include?(ext)
       if path_part.end_with?('/') || !path_part.include?('.')
-        path_part = "#{path_part.chomp('/')}/index.html"
+        base_without_slash = path_part.chomp('/')
+        candidate_on_disk = if !path_part.end_with?('/') && respond_to?(:find_extensionless_asset_on_disk) && respond_to?(:backup_path)
+                              clean_rel = base_without_slash.sub(%r{\A/+}, '')
+                              find_extensionless_asset_on_disk(File.join(backup_path, clean_rel))
+                            end
+
+        if candidate_on_disk
+          path_part = "#{base_without_slash}#{File.extname(candidate_on_disk)}"
+        else
+          path_part = "#{base_without_slash}/index.html"
+        end
       end
     end
 
     clean_path = path_part.sub(%r{\A/+}, '')
-    "#{root_prefix}#{clean_path}"
+    "#{root_prefix}#{clean_path}#{fragment_suffix}"
   end
 
   private
