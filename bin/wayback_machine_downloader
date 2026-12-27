@@ -32,7 +32,7 @@ option_parser = OptionParser.new do |opts|
     options[:to_timestamp] = t
   end
 
-  opts.on("-e", "--exact-url", "Download only the url provied and not the full site") do |t|
+  opts.on("-e", "--exact-url", "Download only the url provided and not the full site") do |t|
     options[:exact_url] = t
   end
 
@@ -51,10 +51,8 @@ option_parser = OptionParser.new do |opts|
   opts.on("--keep-duplicates", "Do not collapse duplicate CDX captures by digest") do |t|
     options[:keep_duplicates] = true
   end
-
-  opts.on("-c", "--concurrency NUMBER", Integer, "Number of multiple files to download at a time", "Default is one file at a time (ie. 20)") do |t|
-    options[:threads_count] = t
-  end
+  
+  opts.on("-c", "--concurrency NUMBER", Integer, "Number of multiple files to download at a time", "Default is max(CPU cores, 4), capped at #{WaybackMachineDownloader::CONNECTION_POOL_SIZE}") do |t|
 
   opts.on("-p", "--maximum-snapshot NUMBER", Integer, "Maximum snapshot pages to consider (Default is 100)", "Count an average of 150,000 snapshots per page") do |t|
     options[:maximum_pages] = t
@@ -88,8 +86,12 @@ option_parser = OptionParser.new do |opts|
     options[:delay] = t
   end
 
-  opts.on("--rt", "--retry N", Integer, "Maximum number of retries for failed downloads (default: 3)") do |t|
+  opts.on("--rt", "--retry N", Integer, "Maximum number of retries for failed requests (default: #{WaybackMachineDownloader::MAX_RETRIES}; CDX backoff caps at #{ArchiveAPI::MAX_RETRY_DELAY.to_i}s)") do |t|
     options[:max_retries] = t
+  end
+  
+  opts.on("--timeout SECONDS", Integer, "HTTP timeout in seconds (default: #{WaybackMachineDownloader::DEFAULT_TIMEOUT} connect/write, #{ConnectionPool::DEFAULT_READ_TIMEOUT} read)") do |t|
+    options[:timeout] = t
   end
 
   opts.on("--snapshot-at TIMESTAMP", Integer, "Build a composite snapshot at this timestamp") do |t|
@@ -117,7 +119,7 @@ if (base_url = ARGV[-1])
   options[:base_url] = base_url
   wayback_machine_downloader = WaybackMachineDownloader.new options
   if options[:local_only]
-  wayback_machine_downloader.rewrite_local_files
+    wayback_machine_downloader.rewrite_local_files
   elsif options[:list]
     wayback_machine_downloader.list_files
   else

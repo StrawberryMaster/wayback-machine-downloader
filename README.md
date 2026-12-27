@@ -107,14 +107,23 @@ docker compose run --rm wayback_machine_downloader https://example.com [options]
 There are a few constants in `wayback_machine_downloader.rb` that can be edited for your convenience. The default values may be conservative, so you can adjust them to your needs:
 
 ```ruby
-DEFAULT_TIMEOUT = 30        # HTTP timeout (in seconds)
+DEFAULT_TIMEOUT = 30        # Connect/write HTTP timeout (seconds)
+DEFAULT_READ_TIMEOUT = 120  # Default read timeout (seconds); needed for slow CDX queries
 MAX_RETRIES = 3             # Number of times to retry failed requests
-RETRY_DELAY = 2             # Wait time between retries (seconds)
-RATE_LIMIT = 0.25           # Throttle between requests (seconds)
+RETRY_DELAY = 2             # Base wait time between retries (seconds)
+RATE_LIMIT = 0.25           # Throttle between file requests (seconds)
 CONNECTION_POOL_SIZE = 10   # Maximum simultaneous connections
 MEMORY_BUFFER_SIZE = 16384  # Download buffer size (bytes)
 STATE_CDX_FILENAME = '.cdx.json'       # Stores snapshot listing
 STATE_DB_FILENAME = '.downloaded.txt'  # Tracks completed downloads
+```
+
+You can also find other constants in `archive_api.rb`:
+```ruby
+DEFAULT_CDX_INTERVAL = 2.5         # Minimum seconds between CDX requests (~24 req/min)
+DEFAULT_RATE_LIMIT_COOLDOWN = 30.0 # Minimum cooldown after a 429 response (seconds)
+MAX_RETRY_DELAY = 120.0            # Max exponential backoff between CDX retries (seconds)
+MAX_RETRY_AFTER = 300.0            # Max honored server Retry-After value (seconds)
 ```
 
 ## Advanced usage
@@ -129,7 +138,8 @@ STATE_DB_FILENAME = '.downloaded.txt'  # Tracks completed downloads
 | `-e`, `--exact-url`     | Download exact URL only |
 | `-r`, `--rewritten`     | Download rewritten Wayback Archive files only |
 | `--rt`, `--retry NUM` | Number of tries in case a download fails (default: 3) |
-| `--delay SECONDS` | Delay between downloads in seconds (default: 0)  |
+| `--delay SECONDS` | Delay between downloads in seconds (default: 0) |
+| `--timeout SECONDS` | HTTP timeout in seconds (default: 30 connect/write, 120 read) |
 | `--recursive-subdomains` | Scan downloaded HTML/CSS/JS for subdomains of the base domain and download them too |
 | `--subdomain-depth N` | How many discovery rounds to perform when recursively pulling subdomains |
 | `--local` | Rewrite HTML/CSS/JS to use local relative links |
@@ -239,7 +249,7 @@ ruby wayback_machine_downloader https://example.com --exclude "/\.(gif|jpg|jpeg)
 ### Performance
 | Option | Description |
 |--------|-------------|
-| `-c NUM`, `--concurrency NUM` | Concurrent downloads (default: 1) |
+| `-c NUM`, `--concurrency NUM` | Concurrent downloads (default: max(CPU cores, 4), capped at `CONNECTION_POOL_SIZE` = 10) |
 | `-p NUM`, `--maximum-snapshot NUM` | Max snapshot pages (150k snapshots/page) |
 
 **Increase concurrency**
@@ -349,7 +359,7 @@ end
 2. Create a feature branch
 3. Submit a pull request
 
-**Run tests** (note, these are still broken!):
+**Run tests**:
 ```bash
 bundle exec rake test
 ```
