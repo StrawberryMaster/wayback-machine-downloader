@@ -112,7 +112,7 @@ module ArchiveAPI
         body = response.body.to_s.strip
         reason = ''
       else
-        version = defined?(WaybackMachineDownloader::VERSION) ? WaybackMachineDownloader::VERSION : '2.5.2'
+        version = defined?(WaybackMachineDownloader::VERSION) ? WaybackMachineDownloader::VERSION : '2.5.3'
         request = Net::HTTP::Get.new(request_url)
         request["User-Agent"] = "WaybackMachineDownloader/#{version}"
         request["Connection"] = "keep-alive"
