@@ -18,7 +18,7 @@ jobs:
       runtime_version: ${{ steps.pick.outputs.runtime_version }}
 
     steps:
-     - name: Pick latest cross-platform Ruby in tebako-runtime-ruby
+      - name: Pick latest cross-platform Ruby in tebako-runtime-ruby
         id: pick
         env:
           GH_TOKEN: ${{ secrets.GITHUB_TOKEN }}
