@@ -215,29 +215,42 @@ jobs:
         if: runner.os == 'Windows'
         shell: pwsh
         run: |
-          New-Item -ItemType Directory -Force -Path "$HOME\tebako-bin"
-          New-Item -ItemType Directory -Force -Path "$HOME\tebako-dl"
+          $ErrorActionPreference = 'Stop'
+          New-Item -ItemType Directory -Force -Path "$HOME\tebako-bin" | Out-Null
+          New-Item -ItemType Directory -Force -Path "$HOME\tebako-dl" | Out-Null
 
           gh release download --repo tamatebako/tebako `
             --pattern "*windows-ucrt64*" `
             --dir "$HOME\tebako-dl"
 
+          Write-Host "Downloaded Windows assets:"
+          Get-ChildItem -Path "$HOME\tebako-dl" -File |
+            Sort-Object Name |
+            ForEach-Object { Write-Host ("  {0} ({1} bytes)" -f $_.Name, $_.Length) }
+
           $tools = @('tebako-bootstrap', 'tebako-pkg', 'tebako-shim', 'tebako', 'tfs')
           foreach ($tool in $tools) {
-              $file = Get-ChildItem -Path "$HOME\tebako-dl" -File |
-                  Where-Object {
-                      ($_.Name -like "$tool-*" -or $_.Name -like "$tool.*" -or $_.BaseName -eq $tool) -and
-                      $_.Extension -ne '.sig' -and
-                      $_.Extension -ne '.asc' -and
-                      $_.Extension -ne '.sha256'
-                  } |
-                  Select-Object -First 1
+              $regex = '^' + [regex]::Escape($tool) + '(-v?\d+\.\d+\.\d+([-.][0-9A-Za-z]+)?)?-windows-ucrt64(-x86_64)?(\.exe)?$'
+              $candidates = Get-ChildItem -Path "$HOME\tebako-dl" -File |
+                  Where-Object { $_.Name -match $regex } |
+                  Sort-Object @{ Expression = { $_.Extension -eq '.exe' }; Descending = $true }, Name
 
-              if ($file) {
-                  Copy-Item -Path $file.FullName -Destination "$HOME\tebako-bin\$tool.exe" -Force
-              } else {
-                  Write-Error "Failed to find binary for $tool in downloaded assets."
+              $file = $candidates | Select-Object -First 1
+              if (-not $file) {
+                  throw "Failed to find binary for '$tool' matching /$regex/ in downloaded assets."
               }
+
+              # verify PE header ('MZ') so we never silently copy a non-executable file
+              $header = [byte[]]::new(2)
+              $fs = [System.IO.File]::OpenRead($file.FullName)
+              try { $read = $fs.Read($header, 0, 2) } finally { $fs.Dispose() }
+              if ($read -lt 2 -or $header[0] -ne 0x4D -or $header[1] -ne 0x5A) {
+                  throw "Matched file '$($file.Name)' for '$tool' is not a valid Windows PE executable (missing MZ header)."
+              }
+
+              $dest = "$HOME\tebako-bin\$tool.exe"
+              Copy-Item -Path $file.FullName -Destination $dest -Force
+              Write-Host "Installed $tool <- $($file.Name)"
           }
 
           Remove-Item -Recurse -Force "$HOME\tebako-dl"
