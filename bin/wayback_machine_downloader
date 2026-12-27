@@ -53,6 +53,8 @@ option_parser = OptionParser.new do |opts|
   end
   
   opts.on("-c", "--concurrency NUMBER", Integer, "Number of multiple files to download at a time", "Default is max(CPU cores, 4), capped at #{WaybackMachineDownloader::CONNECTION_POOL_SIZE}") do |t|
+    options[:threads_count] = t
+  end
 
   opts.on("-p", "--maximum-snapshot NUMBER", Integer, "Maximum snapshot pages to consider (Default is 100)", "Count an average of 150,000 snapshots per page") do |t|
     options[:maximum_pages] = t
