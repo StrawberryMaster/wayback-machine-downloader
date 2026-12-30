@@ -187,23 +187,36 @@ jobs:
         if: runner.os != 'Windows'
         shell: bash
         run: |
+          set -euo pipefail
           mkdir -p "$HOME/.local/bin" "$HOME/tebako-dl"
           cd "$HOME/tebako-dl"
 
           if [ "$RUNNER_OS" = "macOS" ]; then
-            gh release download --repo tamatebako/tebako --pattern "*macos-arm64*"
+            TRIPLET="macos-arm64"
           else
-            gh release download --repo tamatebako/tebako --pattern "*linux-gnu-x86_64*"
+            TRIPLET="linux-gnu-x86_64"
           fi
 
+          gh release download --repo tamatebako/tebako --pattern "*${TRIPLET}*"
+
+          shopt -s nullglob
           for tool in tebako-bootstrap tebako-pkg tebako-shim tebako tfs; do
-            for file in "$tool"-*; do
-              if [ -f "$file" ]; then
-                cp "$file" "$HOME/.local/bin/$tool"
-                chmod +x "$HOME/.local/bin/$tool"
+            regex="^${tool}(-v?[0-9]+\.[0-9]+\.[0-9]+([-.][0-9A-Za-z.]+)?)?-${TRIPLET}$"
+            found=""
+            for file in *; do
+              if [ -f "$file" ] && [[ "$file" =~ $regex ]]; then
+                found="$file"
                 break
               fi
             done
+            if [ -z "$found" ]; then
+              echo "::error::Failed to find binary for '$tool' matching /$regex/"
+              ls -la
+              exit 1
+            fi
+            cp "$found" "$HOME/.local/bin/$tool"
+            chmod +x "$HOME/.local/bin/$tool"
+            echo "Installed $tool <- $found"
           done
 
           rm -rf "$HOME/tebako-dl"
@@ -276,36 +289,49 @@ jobs:
 
       - name: Build executable (Unix)
         if: runner.os != 'Windows'
+        shell: bash
         run: |
+          set -euo pipefail
           mkdir -p ../dist
           DIST_DIR=$(cd ../dist && pwd)
+          OUT_PATH="$DIST_DIR/wayback_machine_downloader-${{ matrix.asset_suffix }}${{ matrix.exe_ext }}"
 
           tebako press \
             --root=. \
             --entry-point=bin/wayback_machine_downloader \
-            --output="$DIST_DIR/wayback_machine_downloader-${{ matrix.asset_suffix }}${{ matrix.exe_ext }}" \
+            --output="$OUT_PATH" \
             -R ${{ env.RUBY_VERSION }} \
-            -m self-contained \
-            --format dwarfs
+            -m self-contained
 
-          echo "ASSET_PATH=$DIST_DIR/wayback_machine_downloader-${{ matrix.asset_suffix }}${{ matrix.exe_ext }}" >> $GITHUB_ENV
+          test -f "$OUT_PATH"
+          echo "ASSET_PATH=$OUT_PATH" >> "$GITHUB_ENV"
 
       - name: Build executable (Windows)
         if: runner.os == 'Windows'
         shell: pwsh
         run: |
-          New-Item -ItemType Directory -Force -Path "..\dist"
-          $outPath = (Resolve-Path "..\dist").Path + "\wayback_machine_downloader-${{ matrix.asset_suffix }}${{ matrix.exe_ext }}"
+          $ErrorActionPreference = 'Stop'
+          New-Item -ItemType Directory -Force -Path "..\dist" | Out-Null
+          $distDir = (Resolve-Path "..\dist").Path
+          $outBase = Join-Path $distDir "wayback_machine_downloader-${{ matrix.asset_suffix }}"
+          $outExe  = "$outBase${{ matrix.exe_ext }}"
 
           tebako press `
             --root=. `
             --entry-point=bin/wayback_machine_downloader `
-            --output="$outPath" `
+            --output="$outBase" `
             -R $env:RUBY_VERSION `
-            -m self-contained `
-            --format dwarfs
+            -m self-contained
 
-          "ASSET_PATH=$outPath" | Out-File -FilePath $env:GITHUB_ENV -Encoding utf8 -Append
+          if (-not (Test-Path $outExe)) {
+            if (Test-Path $outBase) {
+              Move-Item -Path $outBase -Destination $outExe -Force
+            } else {
+              throw "Expected executable not found at '$outExe' (or '$outBase')."
+            }
+          }
+
+          "ASSET_PATH=$outExe" | Out-File -FilePath $env:GITHUB_ENV -Encoding utf8 -Append
 
       - name: Upload build artifact
         uses: actions/upload-artifact@v7.0.2
