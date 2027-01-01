@@ -27,6 +27,18 @@ class TestHTTPOkResponse < Net::HTTPOK
   end
 end
 
+class RetryableConnection
+  attr_accessor :use_ssl, :read_timeout, :open_timeout, :keep_alive_timeout, :max_retries
+  attr_reader :start_count
+
+  def start
+    @start_count = (@start_count || 0) + 1
+    raise Errno::ECONNREFUSED, 'connection refused' if @start_count == 1
+
+    self
+  end
+end
+
 class WaybackMachineDownloaderTest < Minitest::Test
 
   def setup
@@ -148,7 +160,7 @@ class WaybackMachineDownloaderTest < Minitest::Test
       connection
     )
 
-    assert_equal :saved, result
+    assert_equal :saved, result.first
     assert_equal 2, connection.paths.length
     assert_includes connection.paths[0], '/web/20200101000000id_/http://www.example.com/index.php'
     assert_includes connection.paths[1], '/web/20200101000000id_/http://www.example.com/new-path'
@@ -156,6 +168,67 @@ class WaybackMachineDownloaderTest < Minitest::Test
     assert_equal 'redirected content', File.read(file_path)
   ensure
     FileUtils.rm_rf(tempdir)
+  end
+
+  def test_download_with_retry_retries_forbidden_responses
+    tempdir = Dir.mktmpdir
+    @wayback_machine_downloader.define_singleton_method(:sleep) { |_duration| }
+
+    forbidden_response = Net::HTTPForbidden.new('1.1', '403', 'Forbidden')
+    success_response = TestHTTPOkResponse.new('retried content')
+    connection = SequenceConnection.new([forbidden_response, success_response])
+    file_path = File.join(tempdir, 'retry-forbidden.html')
+
+    result = @wayback_machine_downloader.send(
+      :download_with_retry,
+      file_path,
+      'http://www.example.com/retry-forbidden.html',
+      20200101000000,
+      connection
+    )
+
+    assert_equal :saved, result.first
+    assert_equal 2, connection.paths.length
+    assert_equal 'retried content', File.read(file_path)
+  ensure
+    FileUtils.rm_rf(tempdir)
+  end
+
+  def test_connection_pool_restores_slot_when_connection_creation_fails
+    pool = ConnectionPool.new(1)
+    connection = Object.new
+    connection.define_singleton_method(:started?) { true }
+    connection.define_singleton_method(:finish) {}
+    attempts = 0
+    pool.define_singleton_method(:create_connection) do
+      attempts += 1
+      raise Errno::ECONNREFUSED, 'connection refused' if attempts == 1
+
+      connection
+    end
+
+    assert_raises(Errno::ECONNREFUSED) { pool.with_connection {} }
+    assert_same connection, pool.with_connection { |http| http }
+  ensure
+    pool&.shutdown
+  end
+
+  def test_connection_creation_retries_connection_refused
+    pool = ConnectionPool.new(1)
+    pool.define_singleton_method(:sleep) { |_duration| }
+    connection = RetryableConnection.new
+    httpx_available = Object.send(:remove_const, :HTTPX_AVAILABLE)
+    Object.const_set(:HTTPX_AVAILABLE, false)
+    original_new = Net::HTTP.method(:new)
+    Net::HTTP.define_singleton_method(:new) { |*| connection }
+
+    assert_same connection, pool.send(:create_connection)
+    assert_equal 2, connection.start_count
+  ensure
+    Net::HTTP.define_singleton_method(:new, original_new) if original_new
+    Object.send(:remove_const, :HTTPX_AVAILABLE)
+    Object.const_set(:HTTPX_AVAILABLE, httpx_available) unless httpx_available.nil?
+    pool&.shutdown
   end
 
   def test_file_list_by_timestamp

@@ -62,7 +62,12 @@ class ConnectionPool
     entry = @pool.pop
     if entry.nil? || stale?(entry)
       safe_finish(entry[:http]) if entry
-      entry = build_connection_entry
+      begin
+        entry = build_connection_entry
+      rescue StandardError
+        @pool << nil
+        raise
+      end
     end
     entry
   end
@@ -154,7 +159,8 @@ class ConnectionPool
       retries = 0
       begin
         http.start
-      rescue Net::OpenTimeout, Net::ReadTimeout, Errno::ECONNRESET, Errno::ETIMEDOUT, SocketError => e
+      rescue Net::OpenTimeout, Net::ReadTimeout, Errno::ECONNRESET, Errno::ETIMEDOUT,
+             Errno::ECONNREFUSED, SocketError => e
         if retries < MAX_RETRIES
           retries += 1
           sleep(2 * retries)
@@ -1489,9 +1495,11 @@ class WaybackMachineDownloader
         elsif code == 404
           @logger.warn("File not found, skipping: #{file_url}")
           return [:skipped_not_found, nil]
-        elsif [401, 403, 410].include?(code)
+        elsif [401, 410].include?(code)
           @logger.warn("Access denied/gone (#{code}), skipping: #{file_url}")
           return [:skipped_not_found, nil]
+        elsif code == 403
+          raise "HTTP Error: #{code}"
         else
           raise "HTTP Error: #{code}"
         end
